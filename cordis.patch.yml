@@ -1,13 +1,16 @@
 # dsh-yuanji（原迹）bundle patch：把会话检索插件插入 profile 名单。
 # 仅宿主侧（无 dsh.client 半边），不向前端投递代码。
-# 语义向量增强（semantic）默认关闭（enabled: false），不写死模型。
-# 明天实机开启示例（如需在 patch 中显式配置，取消下面 config 注释并确认 model 为本机已拉取模型）：
-#     config:
-#       semantic:
-#         enabled: true
-#         apiType: 'ollama'                # 或 'openai'
-#         endpoint: 'http://127.0.0.1:11434'
-#         model: 'granite-embedding:278m'  # 按本机实际模型改，也可用 OpenAI 兼容端点模型如 bge-m3
+# 语义向量增强（semantic）默认关闭（enabled: false），不写死模型（model 留空时 fail-open 纯词法）。
+# 实机如需开启语义：在 profile 的 cordis.patch.yml 添加如下覆盖块（注意 config 为整块替换），
+# 或把下方 config 块按相同缩进放进本文件 insert 的 dsh-yuanji 条目内：
+# - id: dsh-yuanji
+#   name: 'dsh-yuanji'
+#   config:
+#     semantic:
+#       enabled: true
+#       apiType: 'ollama'                # 或 'openai'
+#       endpoint: 'http://127.0.0.1:11434'
+#       model: 'granite-embedding:278m'  # 按本机实际模型改，也可填 OpenAI 兼容模型如 bge-m3 / text-embedding-3-small
 - insert:
     - id: dsh-yuanji
       name: 'dsh-yuanji'

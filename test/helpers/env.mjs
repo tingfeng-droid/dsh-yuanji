@@ -19,6 +19,11 @@ export function ensureToolStub() {
   if (!resolvable) {
     const dir = path.join(REPO_ROOT, 'node_modules', '@deepseek-ai', 'dsh-tools');
     fs.mkdirSync(dir, { recursive: true });
+    // 先写 index.js 再写 package.json：并发测试子进程看到 package.json 时 index.js 必已就绪
+    if (!fs.existsSync(path.join(dir, 'index.js'))) {
+      fs.writeFileSync(path.join(dir, 'index.js'),
+        'export const defineTool = (options) => ({ ...options, __testDefineTool: true });\n');
+    }
     if (!fs.existsSync(path.join(dir, 'package.json'))) {
       fs.writeFileSync(path.join(dir, 'package.json'), JSON.stringify({
         name: '@deepseek-ai/dsh-tools',
@@ -27,10 +32,6 @@ export function ensureToolStub() {
         main: 'index.js',
         exports: { '.': './index.js' },
       }, null, 2));
-    }
-    if (!fs.existsSync(path.join(dir, 'index.js'))) {
-      fs.writeFileSync(path.join(dir, 'index.js'),
-        'export const defineTool = (options) => ({ ...options, __testDefineTool: true });\n');
     }
   }
   stubEnsured = true;
