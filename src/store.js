@@ -1,17 +1,22 @@
-// 旁路索引库（schema 32；M2 升 33 contentless_delete）：自己的文件/application_id/schema，绝不碰官方 sessions.sqlite。
+// 旁路索引库（schema 33，contentless_delete FTS5）：自己的文件/application_id/schema，绝不碰官方 sessions.sqlite。
 // B3：入库即打码（cleanForIndex = normalizeForRedact → redactDeep）。B1：标题 NULL 原样入库。
-// 本阶段（M1）新增：参数化会话过滤下推 querySessions、子串按文档命中关键词数 kwHits 排序、
-// 子代理存量 origin 门禁一次性补正 backfillOriginGate；全表 SELECT * 不再用于 search/list 热路径。
+// schema 33 关键契约：
+// - docs_fts 为 contentless_delete（content='', contentless_delete=1, unicode61），token_text 只进 FTS 不落 docs 列；
+// - 更新/删除会话先按 rowid 对 docs_fts 做批量 DELETE FROM docs_fts WHERE rowid IN (...)，再动 docs，同事务提交，零幽灵残留；
+// - docs 只存 (rowid, session_id, seq, type, time, raw_text) + idx_docs_session(session_id, seq)，省一半体积与全量重建内存；
+// - 指纹分 stat_key(size:mtimeMs) 与 fingerprint(内容 sha256)，支持 mtime 触碰只更新 stat_key 不动 docs；
+// - 增量 appendSession 仅插入新事件对应 docs + FTS，前缀哈希 prefix_hash 校验不符时由 sync 回退全量 replaceSession。
 
 import { DatabaseSync } from 'node:sqlite';
 import fs from 'node:fs';
 import path from 'node:path';
 import { normalizeText, foldWidth, stripZeroWidth, sanitizeSurrogates, normalizeForRedact } from './tokenize.js';
-import { redact, redactDeep } from './privacy.js';
+import { redactDeep } from './privacy.js';
 import { effectiveDelegationDepth } from './session-gate.js';
 
 const APP_ID = 0x52434c4c; // 'RCLL'
-const SCHEMA_VERSION = 32;
+const SCHEMA_VERSION = 33;
+const IN_CHUNK = 400;
 
 /** 入库文本处理：防 null → 折半角/去零宽/净化（normalizeForRedact）→ 迭代凭据打码。 */
 export function cleanForIndex(text) {
@@ -20,7 +25,6 @@ export function cleanForIndex(text) {
 }
 
 function normCwdSqlExpr() {
-  // 与 JS String(cwd).replace(/[\\/]+$/u, '').toLowerCase() 完全同口径
   return "rtrim(lower(COALESCE(cwd, '')), '/\\')";
 }
 
@@ -30,6 +34,17 @@ function toMsOrNull(v) {
   if (Number.isFinite(n)) return n;
   const t = Date.parse(String(v));
   return Number.isFinite(t) ? t : null;
+}
+
+function cleanDocs(docs) {
+  const out = [];
+  for (const doc of docs ?? []) {
+    if (doc.seq === -1) continue; // 标题文档由 title 字段统一维护，避免重复 seq=-1
+    const clean = cleanForIndex(doc.text);
+    if (!clean) continue;
+    out.push({ seq: doc.seq ?? 0, type: doc.type ?? '', time: doc.time ?? 0, clean, token: normalizeText(clean) });
+  }
+  return out;
 }
 
 export class RecallStore {
@@ -49,7 +64,10 @@ export class RecallStore {
       throw new Error(`foreign database (application_id=${app}), refuse to open: ${this.dbPath}`);
     }
     if ((app === APP_ID && ver !== SCHEMA_VERSION) || (app === 0 && ver !== 0 && ver !== SCHEMA_VERSION)) {
-      this.db.exec('DROP TABLE IF EXISTS docs_fts; DROP TABLE IF EXISTS docs; DROP TABLE IF EXISTS sessions; DROP TABLE IF EXISTS meta;');
+      this.db.exec(`
+        DROP TRIGGER IF EXISTS docs_ai; DROP TRIGGER IF EXISTS docs_ad; DROP TRIGGER IF EXISTS docs_au;
+        DROP TABLE IF EXISTS docs_fts; DROP TABLE IF EXISTS docs; DROP TABLE IF EXISTS sessions; DROP TABLE IF EXISTS meta;
+      `);
     }
     this.db.exec(`PRAGMA application_id = ${APP_ID}; PRAGMA user_version = ${SCHEMA_VERSION};`);
   }
@@ -60,39 +78,54 @@ export class RecallStore {
         session_id TEXT PRIMARY KEY,
         cwd TEXT, created_at INTEGER, parent_session TEXT,
         delegation_depth INTEGER, title TEXT,
-        fingerprint TEXT, event_count INTEGER, doc_count INTEGER,
+        fingerprint TEXT, stat_key TEXT, prefix_hash TEXT,
+        event_count INTEGER, doc_count INTEGER,
         indexed_at INTEGER, partial INTEGER DEFAULT 0
       );
       CREATE TABLE IF NOT EXISTS docs(
         rowid INTEGER PRIMARY KEY AUTOINCREMENT,
         session_id TEXT NOT NULL, seq INTEGER, type TEXT, time INTEGER,
-        raw_text TEXT, token_text TEXT
+        raw_text TEXT
       );
-      CREATE INDEX IF NOT EXISTS idx_docs_session ON docs(session_id);
+      CREATE INDEX IF NOT EXISTS idx_docs_session ON docs(session_id, seq);
       CREATE VIRTUAL TABLE IF NOT EXISTS docs_fts USING fts5(
-        token_text, content='docs', content_rowid='rowid', tokenize='unicode61'
+        token_text, content='', contentless_delete=1, tokenize='unicode61'
       );
       CREATE TABLE IF NOT EXISTS meta(key TEXT PRIMARY KEY, value TEXT);
     `);
     this._stmts = {
-      oldDocs: this.db.prepare('SELECT rowid, token_text FROM docs WHERE session_id = ?'),
-      delFts: this.db.prepare("INSERT INTO docs_fts(docs_fts, rowid, token_text) VALUES('delete', ?, ?)"),
+      selDocRowids: this.db.prepare('SELECT rowid FROM docs WHERE session_id = ?'),
+      delFtsByRowid: this.db.prepare('DELETE FROM docs_fts WHERE rowid = ?'),
       delDocs: this.db.prepare('DELETE FROM docs WHERE session_id = ?'),
-      insDoc: this.db.prepare('INSERT INTO docs(session_id, seq, type, time, raw_text, token_text) VALUES(?,?,?,?,?,?)'),
+      insDoc: this.db.prepare('INSERT INTO docs(session_id, seq, type, time, raw_text) VALUES(?,?,?,?,?)'),
       insFts: this.db.prepare('INSERT INTO docs_fts(rowid, token_text) VALUES(?, ?)'),
+      selTitleDoc: this.db.prepare("SELECT rowid, raw_text FROM docs WHERE session_id = ? AND seq = -1 LIMIT 1"),
+      updTitleDoc: this.db.prepare('UPDATE docs SET raw_text = ?, time = ? WHERE rowid = ?'),
+      delDocByRowid: this.db.prepare('DELETE FROM docs WHERE rowid = ?'),
+      cntDocs: this.db.prepare('SELECT count(*) AS c FROM docs WHERE session_id = ?'),
       upsertSession: this.db.prepare(`
         INSERT INTO sessions(session_id, cwd, created_at, parent_session, delegation_depth, title,
-                             fingerprint, event_count, doc_count, indexed_at, partial)
-        VALUES(?,?,?,?,?,?,?,?,?,?,?)
+                             fingerprint, stat_key, prefix_hash, event_count, doc_count, indexed_at, partial)
+        VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)
         ON CONFLICT(session_id) DO UPDATE SET
           cwd=excluded.cwd, created_at=excluded.created_at, parent_session=excluded.parent_session,
           delegation_depth=excluded.delegation_depth, title=excluded.title, fingerprint=excluded.fingerprint,
+          stat_key=excluded.stat_key, prefix_hash=excluded.prefix_hash,
           event_count=excluded.event_count, doc_count=excluded.doc_count, indexed_at=excluded.indexed_at,
           partial=excluded.partial
+      `),
+      updStatKey: this.db.prepare('UPDATE sessions SET stat_key = ?, fingerprint = COALESCE(?, fingerprint) WHERE session_id = ?'),
+      updSessionMeta: this.db.prepare(`
+        UPDATE sessions SET cwd = ?, created_at = ?, parent_session = ?, delegation_depth = ?, title = ?,
+          fingerprint = COALESCE(?, fingerprint), stat_key = COALESCE(?, stat_key), partial = ? WHERE session_id = ?
       `),
       delSession: this.db.prepare('DELETE FROM sessions WHERE session_id = ?'),
       bumpDelegation: this.db.prepare('UPDATE sessions SET delegation_depth = MAX(COALESCE(delegation_depth,0), 1) WHERE session_id = ?'),
       fingerprints: this.db.prepare('SELECT session_id, fingerprint FROM sessions'),
+      sessionSyncMeta: this.db.prepare(`
+        SELECT session_id, fingerprint, stat_key, event_count, doc_count, prefix_hash, partial, title, delegation_depth, parent_session, cwd, created_at
+        FROM sessions
+      `),
       ftsGroups: this.db.prepare(`
         WITH m AS MATERIALIZED (
           SELECT d.session_id AS session_id, bm25(docs_fts) AS score, d.time AS time
@@ -109,31 +142,124 @@ export class RecallStore {
       setMeta: this.db.prepare('INSERT INTO meta(key,value) VALUES(?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value'),
       getMeta: this.db.prepare('SELECT value FROM meta WHERE key = ?'),
     };
+    this._delFtsInCache = new Map();
+  }
+
+  #delFtsStmt(n) {
+    let st = this._delFtsInCache.get(n);
+    if (!st) {
+      st = this.db.prepare(`DELETE FROM docs_fts WHERE rowid IN (${Array.from({ length: n }, () => '?').join(',')})`);
+      this._delFtsInCache.set(n, st);
+    }
+    return st;
+  }
+
+  #insertDocsRows(sessionId, cleanList) {
+    const s = this._stmts;
+    for (const d of cleanList) {
+      const r = s.insDoc.run(sessionId, d.seq, d.type, d.time, d.clean);
+      const rowid = Number(r.lastInsertRowid);
+      s.insFts.run(rowid, d.token);
+    }
+  }
+
+  #deleteSessionFtsAndDocs(sessionId) {
+    const s = this._stmts;
+    const rowids = s.selDocRowids.all(sessionId).map((r) => r.rowid);
+    // 批量删除 docs_fts：不逐行事务外执行，统一在调用方 BEGIN 事务内分块 IN (?,...)
+    for (let i = 0; i < rowids.length; i += IN_CHUNK) {
+      const chunk = rowids.slice(i, i + IN_CHUNK);
+      this.#delFtsStmt(chunk.length).run(...chunk);
+    }
+    s.delDocs.run(sessionId);
+  }
+
+  #syncTitleDoc(sessionId, titleClean, time) {
+    const s = this._stmts;
+    const existing = s.selTitleDoc.get(sessionId);
+    if (titleClean) {
+      if (existing) {
+        if (existing.raw_text !== titleClean) {
+          s.updTitleDoc.run(titleClean, time ?? 0, existing.rowid);
+          s.delFtsByRowid.run(existing.rowid);
+          s.insFts.run(existing.rowid, normalizeText(titleClean));
+        }
+      } else {
+        const r = s.insDoc.run(sessionId, -1, 'session/title', time ?? 0, titleClean);
+        s.insFts.run(Number(r.lastInsertRowid), normalizeText(titleClean));
+      }
+    } else if (existing) {
+      s.delFtsByRowid.run(existing.rowid);
+      s.delDocByRowid.run(existing.rowid);
+    }
+  }
+
+  #depth(meta) {
+    return meta.origin !== undefined
+      ? effectiveDelegationDepth({ origin: meta.origin, delegationDepth: meta.delegationDepth })
+      : (Number(meta.delegationDepth ?? 0) || 0);
+  }
+
+  #sessionValues(meta, docCount) {
+    const title = meta.title == null ? null : cleanForIndex(meta.title);
+    return [
+      meta.sessionId, meta.cwd ?? '', meta.createdAt ?? 0, meta.parentSession ?? '',
+      this.#depth(meta), title, meta.fingerprint ?? '', meta.statKey ?? null, meta.prefixHash ?? null,
+      meta.eventCount ?? 0, docCount, Date.now(), meta.partial ? 1 : 0,
+    ];
   }
 
   replaceSession(meta, docs) {
     const s = this._stmts;
-    const title = meta.title == null ? null : cleanForIndex(meta.title);
-    const depth = meta.origin !== undefined
-      ? effectiveDelegationDepth({ origin: meta.origin, delegationDepth: meta.delegationDepth })
-      : (Number(meta.delegationDepth ?? 0) || 0);
+    const cleanList = cleanDocs(docs);
+    const titleClean = meta.title == null ? null : cleanForIndex(meta.title);
+    const titleDoc = titleClean ? { seq: -1, type: 'session/title', time: meta.createdAt ?? 0, clean: titleClean, token: normalizeText(titleClean) } : null;
     this.db.exec('BEGIN');
     try {
-      for (const old of s.oldDocs.all(meta.sessionId)) s.delFts.run(old.rowid, old.token_text);
-      s.delDocs.run(meta.sessionId);
-      let inserted = 0;
-      for (const doc of docs) {
-        const clean = cleanForIndex(doc.text);
-        if (!clean) continue;
-        const token = normalizeText(clean);
-        const r = s.insDoc.run(meta.sessionId, doc.seq, doc.type, doc.time, clean, token);
-        s.insFts.run(Number(r.lastInsertRowid), token);
-        inserted++;
-      }
-      s.upsertSession.run(
-        meta.sessionId, meta.cwd ?? '', meta.createdAt ?? 0, meta.parentSession ?? '',
-        depth, title, meta.fingerprint ?? '',
-        meta.eventCount ?? 0, inserted, Date.now(), meta.partial ? 1 : 0,
+      this.#deleteSessionFtsAndDocs(meta.sessionId);
+      this.#insertDocsRows(meta.sessionId, cleanList);
+      if (titleDoc) this.#insertDocsRows(meta.sessionId, [titleDoc]);
+      const docCount = Number(s.cntDocs.get(meta.sessionId).c);
+      s.upsertSession.run(...this.#sessionValues(meta, docCount));
+      this.db.exec('COMMIT');
+    } catch (e) {
+      this.db.exec('ROLLBACK');
+      throw e;
+    }
+  }
+
+  /** 增量追加：仅插入新事件 docs + FTS；标题文档变化时只更新那一行（同 rowid 重建 FTS 项）。 */
+  appendSession(meta, newDocs) {
+    const s = this._stmts;
+    const cleanList = cleanDocs(newDocs);
+    this.db.exec('BEGIN');
+    try {
+      this.#insertDocsRows(meta.sessionId, cleanList);
+      this.#syncTitleDoc(meta.sessionId, meta.title == null ? null : cleanForIndex(meta.title), meta.createdAt ?? 0);
+      const docCount = Number(s.cntDocs.get(meta.sessionId).c);
+      s.upsertSession.run(...this.#sessionValues(meta, docCount));
+      this.db.exec('COMMIT');
+    } catch (e) {
+      this.db.exec('ROLLBACK');
+      throw e;
+    }
+  }
+
+  /** 纯 mtime 触碰：内容 sha256 未变时只更新 stat_key，绝不重写 docs/FTS。 */
+  updateSessionStatKey(sessionId, statKey, fingerprint) {
+    this._stmts.updStatKey.run(statKey ?? null, fingerprint ?? null, sessionId);
+  }
+
+  /** 事件数与前缀未变但标题或头元数据变化：只改 sessions 行与标题 doc，不重写正文 docs。 */
+  updateSessionMeta(meta) {
+    const s = this._stmts;
+    const titleClean = meta.title == null ? null : cleanForIndex(meta.title);
+    this.db.exec('BEGIN');
+    try {
+      this.#syncTitleDoc(meta.sessionId, titleClean, meta.createdAt ?? 0);
+      s.updSessionMeta.run(
+        meta.cwd ?? '', meta.createdAt ?? 0, meta.parentSession ?? '', this.#depth(meta), titleClean,
+        meta.fingerprint ?? null, meta.statKey ?? null, meta.partial ? 1 : 0, meta.sessionId,
       );
       this.db.exec('COMMIT');
     } catch (e) {
@@ -143,12 +269,10 @@ export class RecallStore {
   }
 
   removeSession(sessionId) {
-    const s = this._stmts;
     this.db.exec('BEGIN');
     try {
-      for (const old of s.oldDocs.all(sessionId)) s.delFts.run(old.rowid, old.token_text);
-      s.delDocs.run(sessionId);
-      s.delSession.run(sessionId);
+      this.#deleteSessionFtsAndDocs(sessionId);
+      this._stmts.delSession.run(sessionId);
       this.db.exec('COMMIT');
     } catch (e) {
       this.db.exec('ROLLBACK');
@@ -156,7 +280,6 @@ export class RecallStore {
     }
   }
 
-  /** 存量 origin='subagent' 但 delegation_depth=0 行一次性补正（事务执行，不改指纹）。 */
   backfillOriginGate(headers) {
     const ids = [];
     for (const h of headers ?? []) {
@@ -181,6 +304,13 @@ export class RecallStore {
   fingerprints() {
     const map = new Map();
     for (const row of this._stmts.fingerprints.all()) map.set(row.session_id, row.fingerprint);
+    return map;
+  }
+
+  /** 同步元数据一次性读取（避免 sync 内 N+1 查询）：Map<session_id, row> */
+  sessionSyncMeta() {
+    const map = new Map();
+    for (const row of this._stmts.sessionSyncMeta.all()) map.set(row.session_id, row);
     return map;
   }
 
@@ -250,10 +380,6 @@ export class RecallStore {
     return { sql, params };
   }
 
-  /** 参数化 SQL 会话过滤下推（消除 search/list 每次 SELECT * FROM sessions 全表水合）。
-   *  口径：includeSubagents=false 时 delegation_depth<=0；cwd 归一（小写+去尾斜杠）；
-   *  dateFrom/dateTo 比 sessions.created_at；excludeSessionIds 用 json_each 单参数避免 SQLite 变量上限；
-   *  sessionIds（可选）把候选会话集合下推，只回传候选且通过过滤的行，按 session_id 字典序稳定返回。 */
   querySessions(filter = {}) {
     if (Array.isArray(filter.sessionIds) && filter.sessionIds.length === 0) return [];
     const where = [];
@@ -286,7 +412,6 @@ export class RecallStore {
       const cutoff = filter.activeSinceMs != null ? Number(filter.activeSinceMs) : (Date.now() - (Number(filter.activeWindowMinutes) || 20) * 60000);
       where.push(`COALESCE((SELECT max(d.time) FROM docs d WHERE d.session_id = sessions.session_id), sessions.created_at, 0) < ?`);
       params.push(cutoff);
-      // 与当前会话的直接/间接父子关系也一并排除（父链 + 后代链）
       const rootId = filter.activeRootId ? String(filter.activeRootId) : null;
       if (rootId) {
         const relRows = this.db.prepare(`
@@ -302,15 +427,14 @@ export class RecallStore {
           SELECT id FROM desc_chain
         `).all(rootId, rootId).map((r) => r.id);
         if (relRows.length) {
-          const relSet = [...new Set(relRows)];
-          // 单独 AND NOT IN，避免前面已 push 的参数错位
           where.push('session_id NOT IN (SELECT value FROM json_each(?))');
-          params.push(JSON.stringify(relSet));
+          params.push(JSON.stringify([...new Set(relRows)]));
         }
       }
     }
     const sql = `
-      SELECT session_id, cwd, created_at, parent_session, delegation_depth, title, fingerprint, event_count, doc_count, indexed_at, partial
+      SELECT session_id, cwd, created_at, parent_session, delegation_depth, title, fingerprint, stat_key,
+             prefix_hash, event_count, doc_count, indexed_at, partial
       FROM sessions
       ${where.length ? 'WHERE ' + where.join(' AND ') : ''}
       ORDER BY session_id ASC
@@ -355,7 +479,6 @@ export class RecallStore {
     `).all(matchExpr, ...sessionIds, ...f.params, perSession);
   }
 
-  /** 子串候选按「单条文档命中的不同关键词数 kwHits」SQL 打分排序，限定在候选 sessionIds 集合内。 */
   substringSessionDocsBatch(terms, sessionIds, perSession = 3, filter = {}) {
     const clean = terms.map((t) => this.#normTerm(t)).filter(Boolean);
     if (!clean.length || !sessionIds.length) return [];
@@ -378,12 +501,39 @@ export class RecallStore {
     `).all(...clean, ...clean, ...sessionIds, ...f.params, perSession);
   }
 
+  /** 语义向量侧车按 (session_id, seq) 批量回查当前库内真实文档（用于缓存校验与侧车候选映射）。 */
+  getDocsByKeys(pairs) {
+    if (!Array.isArray(pairs) || !pairs.length) return [];
+    const seen = new Set();
+    const uniq = [];
+    for (const p of pairs) {
+      const k = JSON.stringify({ s: String(p.session_id), q: Number(p.seq) });
+      if (!seen.has(k)) { seen.add(k); uniq.push(JSON.parse(k)); }
+    }
+    return this.db.prepare(`
+      SELECT d.session_id, d.seq, d.type, d.time, d.raw_text
+      FROM json_each(?) j
+      CROSS JOIN docs d ON d.session_id = json_extract(j.value, '$.s') AND d.seq = json_extract(j.value, '$.q')
+    `).all(JSON.stringify(uniq));
+  }
+
   counts() {
     return this._stmts.counts.get();
   }
 
   setMeta(key, value) {
     this._stmts.setMeta.run(key, String(value));
+  }
+
+  setMetas(obj) {
+    this.db.exec('BEGIN');
+    try {
+      for (const [k, v] of Object.entries(obj ?? {})) this._stmts.setMeta.run(k, String(v));
+      this.db.exec('COMMIT');
+    } catch (e) {
+      this.db.exec('ROLLBACK');
+      throw e;
+    }
   }
 
   getMeta(key) {

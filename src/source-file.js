@@ -1,7 +1,7 @@
 // 文件会话源（P1 独立运行 / P2 兜底）：直接读 ~/.dsh/sessions 下的 v4 日志。
-// 解析法来自冷库 da145f2a 与 _tools/export-sessions.mjs 的实测打通版本：
-// 多帧 zstd 按魔数 28 B5 2F FD 切分逐帧解压；坏帧跳过并如实计数。
-// 只读，绝不写会话文件。P2 宿主内优先走官方读取契约（ServiceSessionSource），本源兜底。
+// 解析法：多帧 zstd 按魔数 28 B5 2F FD 切分逐帧解压；坏帧跳过并如实计数。只读，绝不写会话文件。
+// M2 增量枚举：list() 先用 size/mtimeMs 生成 statKey，仅首次见到或 stat 变化才读文件算内容 sha256；
+// 支持传入 opts.known（Map/对象，值含 stat_key/statKey 与 fingerprint）跨进程重启命中同 stat 直接复用哈希。
 
 import fs from 'node:fs';
 import path from 'node:path';
@@ -27,7 +27,10 @@ export function decodeZstdFrames(buf) {
     const s = starts[k];
     const e = k + 1 < starts.length ? starts[k + 1] : buf.length;
     try {
-      out += zlib.zstdDecompressSync(buf.subarray(s, e)).toString('utf8');
+      const dec = zlib.zstdDecompressSync(buf.subarray(s, e));
+      // 实测未写完的截断尾帧在 Node zstdDecompressSync 下返回 0 字节而不抛错：须显式判空避免误判为完整帧
+      if (dec.length === 0) continue;
+      out += dec.toString('utf8');
       ok++;
     } catch {
       // 单帧坏了（含 live 会话未写完的尾帧）跳过，不影响其它帧
@@ -36,13 +39,30 @@ export function decodeZstdFrames(buf) {
   return { text: out, frames: starts.length, ok };
 }
 
+function sha256Hex(buf) {
+  return crypto.createHash('sha256').update(buf).digest('hex');
+}
+
 export class FileSessionSource {
   constructor(root = path.join(os.homedir(), '.dsh', 'sessions')) {
     this.root = root;
+    this._hashCache = new Map(); // file -> { size, mtimeMs, hash }
+    this._readStats = { hashedFiles: 0 };
   }
 
-  /** 枚举全部会话日志，返回轻量条目（不解压）。 */
-  async list() {
+  stat(file) {
+    const st = fs.statSync(file);
+    return { size: st.size, mtimeMs: Math.floor(st.mtimeMs) };
+  }
+
+  /** 枚举全部会话日志，返回轻量条目（默认不解压，stat 未变不重算哈希）。 */
+  async list(opts = {}) {
+    const known = opts.known;
+    const knownRow = (id) => {
+      if (!known) return null;
+      if (typeof known.get === 'function') return known.get(id) ?? null;
+      return known[id] ?? null;
+    };
     const entries = [];
     if (!fs.existsSync(this.root)) return entries;
     for (const ws of fs.readdirSync(this.root)) {
@@ -55,17 +75,35 @@ export class FileSessionSource {
         let fst;
         try { fst = fs.statSync(file); } catch { continue; }
         if (!fst.isFile()) continue;
-        // 修 B4：内容哈希指纹（对齐官方 sha256），等长改内容＋复原 mtime 也能识别。
-        // 代价：list 需读全文件算哈希（增量约 1s 级），换一致性。
-        const buf = fs.readFileSync(file);
-        const hash = crypto.createHash('sha256').update(buf).digest('hex');
+        const size = fst.size;
+        const mtimeMs = Math.floor(fst.mtimeMs);
+        const statKey = `${size}:${mtimeMs}`;
+        const kr = knownRow(sess);
+        const kStat = kr?.statKey ?? kr?.stat_key;
+        let hash = null;
+        if (kr && kStat === statKey && kr.fingerprint) {
+          hash = kr.fingerprint;
+        } else {
+          const c = this._hashCache.get(file);
+          if (c && c.size === size && c.mtimeMs === mtimeMs) {
+            hash = c.hash;
+          } else {
+            try {
+              hash = sha256Hex(fs.readFileSync(file));
+            } catch { continue; }
+            this._hashCache.set(file, { size, mtimeMs, hash });
+            this._readStats.hashedFiles++;
+          }
+        }
         entries.push({
           dirId: sess,
           wsKey: ws,
           file,
-          size: fst.size,
-          mtimeMs: Math.floor(fst.mtimeMs),
-          fingerprint: `${fst.size}:${Math.floor(fst.mtimeMs)}:${hash}`,
+          size,
+          mtimeMs,
+          statKey,
+          contentHash: hash,
+          fingerprint: hash, // 纯内容 sha256：纯 touch mtime 时内容指纹不变
         });
       }
     }
@@ -75,6 +113,8 @@ export class FileSessionSource {
   /** 读一个会话：头、最新标题、事件流。格式版本不符显式报错，不静默误解析。 */
   async read(entry) {
     const raw = fs.readFileSync(entry.file);
+    const hash = sha256Hex(raw);
+    this._hashCache.set(entry.file, { size: raw.length, mtimeMs: fs.statSync(entry.file).mtimeMs | 0, hash });
     const { text, frames, ok } = decodeZstdFrames(raw);
     const events = [];
     let header = null;
@@ -103,7 +143,8 @@ export class FileSessionSource {
       partial: ok < frames, // 有坏帧/未写完尾帧 ⇒ 如实标注
       frames,
       okFrames: ok,
-      fingerprint: entry.fingerprint,
+      contentHash: hash,
+      fingerprint: hash,
     };
   }
 }

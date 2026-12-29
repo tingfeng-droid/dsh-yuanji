@@ -1,5 +1,6 @@
-// 增量同步（M1：内容指纹 + 子代理 origin 门禁写库与一次性存量补正；M2 扩展 stat 快筛与 append 增量）。
+// 增量同步：stat 快筛 → 内容哈希触碰免写 docs → 前缀哈希校验 append → 回退全量 replace。
 // 所有 store 方法一律 await，兼容同步 RecallStore 与 Worker RPC store 代理。
+// 对仅提供 fingerprint 的旧测试替身/源：entry.fingerprint 相等即 skipped，事件变化回退 replaceSession 正常入库。
 
 import crypto from 'node:crypto';
 import { buildDocs } from './extract.js';
@@ -9,7 +10,7 @@ export function sha256Hex(buf) {
   return crypto.createHash('sha256').update(buf).digest('hex');
 }
 
-/** 已处理事件前缀哈希：header 核心字段 + 前 count 条事件的确定性 JSON 序列化滚动 sha256。 */
+/** 事件前缀哈希：header 核心字段 + 前 count 条事件 JSON，用于 append 前缀一致性校验与全量内容判重。 */
 export function hashEventPrefix(header, events, count) {
   const h = crypto.createHash('sha256');
   h.update(JSON.stringify({
@@ -32,7 +33,6 @@ export function delegationForHeader(header) {
   return effectiveDelegationDepth(header);
 }
 
-/** 从可用的 sessionQuery / entry 列表获取带 origin 的会话头（用于 originGateBackfillV1）。 */
 async function collectSessionHeaders(source, entries, opts) {
   if (typeof opts.listSessionRecords === 'function') {
     try { return await opts.listSessionRecords(); } catch { /* 降级 */ }
@@ -44,25 +44,60 @@ async function collectSessionHeaders(source, entries, opts) {
   return fromEntries.length ? fromEntries : null;
 }
 
-/**
- * @param {object} store RecallStore 或 worker store 代理
- * @param {object} source {list(opts?), read(entry)}
- * @param {object} opts {onProgress, batchSize, listSessionRecords, skipBackfill}
- */
+async function readSyncMeta(store) {
+  if (typeof store.sessionSyncMeta === 'function') {
+    const m = await store.sessionSyncMeta();
+    if (m instanceof Map) return m;
+    if (Array.isArray(m)) return new Map(m.map((r) => [r.session_id, r]));
+  }
+  const fps = await store.fingerprints();
+  const out = new Map();
+  for (const [k, v] of fps) out.set(k, { session_id: k, fingerprint: v });
+  return out;
+}
+
+async function writeSyncMeta(store, metaObj) {
+  if (typeof store.setMetas === 'function') { await store.setMetas(metaObj); return; }
+  for (const [k, v] of Object.entries(metaObj)) await store.setMeta(k, String(v));
+}
+
 export async function sync(store, source, opts = {}) {
   const t0 = Date.now();
-  const entries = await source.list(opts.sourceListOpts);
-  const known = await store.fingerprints();
+  const knownMeta = await readSyncMeta(store);
+  const entries = await source.list({ known: knownMeta });
   const seen = new Set();
-  let added = 0, updated = 0, skipped = 0, failed = 0, partial = 0;
+  let added = 0, updated = 0, appended = 0, skipped = 0, failed = 0, partial = 0, statTouched = 0;
   const failures = [];
 
   for (const entry of entries) {
-    if (known.get(entry.dirId) === entry.fingerprint && entry.fingerprint != null) {
+    let row = knownMeta.get(entry.dirId);
+    const statKey = entry.statKey ?? (entry.size != null && entry.mtimeMs != null ? `${entry.size}:${entry.mtimeMs}` : null);
+    const rowStatKey = row?.stat_key ?? row?.statKey;
+    const rowPrefixEarly = row ? (row.prefix_hash ?? row.prefixHash) : undefined;
+
+    // 1) stat 快筛：size+mtime 与库内完全一致 → 免读免哈希直接跳过
+    if (row && statKey && rowStatKey === statKey) {
       seen.add(entry.dirId);
       skipped++;
       continue;
     }
+    // 2) 文件内容 sha256 已在 list 阶段获得且与库内指纹一致（典型纯 touch mtime）：只更新 stat_key，不动 docs
+    if (row && entry.contentHash && row.fingerprint && entry.contentHash === row.fingerprint) {
+      if (typeof store.updateSessionStatKey === 'function') {
+        await store.updateSessionStatKey(entry.dirId, statKey, entry.contentHash);
+        if (rowStatKey !== statKey) statTouched++;
+      }
+      seen.add(entry.dirId);
+      skipped++;
+      continue;
+    }
+    // 3) 旧测试替身：无 statKey 仅给 fingerprint 且相等 → skipped
+    if (row && !statKey && entry.fingerprint != null && row.fingerprint === entry.fingerprint) {
+      seen.add(entry.dirId);
+      skipped++;
+      continue;
+    }
+
     let data;
     try {
       data = await source.read(entry);
@@ -71,27 +106,61 @@ export async function sync(store, source, opts = {}) {
       failures.push({ file: entry.file, error: String(e?.message ?? e) });
       continue;
     }
-    const id = data.header.id ?? entry.dirId;
+    const id = data.header?.id ?? entry.dirId;
     seen.add(id);
-    const fp = data.fingerprint ?? entry.fingerprint;
-    if (known.get(id) === fp) { skipped++; continue; }
-    const docs = buildDocs(data.events);
-    if (typeof data.title === 'string' && data.title) {
-      docs.push({ seq: -1, type: 'session/title', time: data.header.createdAt ?? 0, text: data.title });
-    }
-    await store.replaceSession({
+    if (id !== entry.dirId) row = knownMeta.get(id) ?? row;
+    const events = Array.isArray(data.events) ? data.events : [];
+    const fullHash = hashEventPrefix(data.header, events, events.length);
+    const titleVal = data.title === undefined ? (row?.title ?? null) : data.title;
+    const headerMeta = {
       sessionId: id,
       cwd: data.header.cwd ?? '',
       createdAt: data.header.createdAt ?? 0,
       parentSession: data.header.parentSession ?? '',
       delegationDepth: delegationForHeader(data.header),
       origin: data.header.origin,
-      title: data.title ?? null,
-      fingerprint: fp,
-      eventCount: data.events.length,
-      partial: data.partial,
-    }, docs);
-    if (known.has(id)) updated++; else added++;
+      title: titleVal,
+      fingerprint: entry.contentHash ?? data.contentHash ?? data.fingerprint ?? null,
+      statKey: statKey ?? row?.stat_key ?? row?.statKey ?? null,
+      eventCount: events.length,
+      prefixHash: fullHash,
+      partial: data.partial ? 1 : 0,
+    };
+
+    const rowCount = row ? Number(row.event_count ?? row.eventCount) : -1;
+    const rowPrefix = row ? (row.prefix_hash ?? row.prefixHash) : undefined;
+    const sameEvents = !!(row && Number.isInteger(rowCount) && rowCount === events.length
+      && typeof rowPrefix === 'string' && rowPrefix.length > 0 && rowPrefix === fullHash);
+    const legacySame = !!(row && !rowPrefix && row.fingerprint && headerMeta.fingerprint && row.fingerprint === headerMeta.fingerprint);
+    if (row && (sameEvents || legacySame)) {
+      if (typeof store.updateSessionMeta === 'function') await store.updateSessionMeta(headerMeta);
+      if (typeof store.updateSessionStatKey === 'function' && headerMeta.statKey) {
+        await store.updateSessionStatKey(id, headerMeta.statKey, headerMeta.fingerprint);
+      }
+      seen.add(id);
+      skipped++;
+      continue;
+    }
+
+    // 增量 append：新事件更多且前 oldEventCount 条前缀哈希完全一致（含 partial 边界由前缀哈希实证）
+    const canAppend = !!row && typeof store.appendSession === 'function'
+      && Number.isInteger(rowCount) && rowCount >= 0
+      && events.length > rowCount
+      && typeof rowPrefix === 'string' && rowPrefix.length > 0
+      && hashEventPrefix(data.header, events, rowCount) === rowPrefix;
+
+    if (canAppend) {
+      const allBuilt = buildDocs(events); // 全量 buildDocs 以正确配对跨边界 tool/call ↔ tool/result
+      const tailSeqs = new Set(events.slice(rowCount).map((e, idx) => e.seq ?? (rowCount + idx)));
+      const newDocs = allBuilt.filter((d) => d.seq !== -1 && tailSeqs.has(d.seq));
+      await store.appendSession(headerMeta, newDocs);
+      appended++;
+      updated++;
+    } else {
+      const docs = buildDocs(events);
+      await store.replaceSession(headerMeta, docs);
+      if (knownMeta.has(id)) updated++; else added++;
+    }
     if (data.partial) partial++;
     if (opts.onProgress && (added + updated) % (opts.batchSize ?? 20) === 0) {
       opts.onProgress({ added, updated, skipped, failed, done: seen.size, total: entries.length });
@@ -99,11 +168,10 @@ export async function sync(store, source, opts = {}) {
   }
 
   let removed = 0;
-  for (const id of known.keys()) {
+  for (const id of knownMeta.keys()) {
     if (!seen.has(id)) { await store.removeSession(id); removed++; }
   }
 
-  // 存量 delegation_depth=0 但 origin='subagent' 行一次性幂等补正（不触发全量重读正文）
   if (!opts.skipBackfill && (await store.getMeta('originGateBackfillV1')) !== '1') {
     const records = await collectSessionHeaders(source, entries, opts);
     if (records) {
@@ -113,9 +181,11 @@ export async function sync(store, source, opts = {}) {
   }
 
   const elapsedMs = Date.now() - t0;
-  await store.setMeta('lastSyncAt', Date.now());
-  await store.setMeta('totalSessions', entries.length);
-  await store.setMeta('lastSyncMs', elapsedMs);
-  await store.setMeta('partialSessions', partial);
-  return { added, updated, removed, skipped, failed, partial, total: entries.length, elapsedMs, failures };
+  await writeSyncMeta(store, {
+    lastSyncAt: Date.now(),
+    totalSessions: entries.length,
+    lastSyncMs: elapsedMs,
+    partialSessions: partial,
+  });
+  return { added, updated, appended, removed, skipped, failed, partial, statTouched, total: entries.length, elapsedMs, failures };
 }
