@@ -507,7 +507,10 @@ export class RecallStore {
     const seen = new Set();
     const uniq = [];
     for (const p of pairs) {
-      const k = JSON.stringify({ s: String(p.session_id), q: Number(p.seq) });
+      const sid = Array.isArray(p) ? p[0] : p?.session_id;
+      const sq = Array.isArray(p) ? p[1] : p?.seq;
+      if (sid == null || sq == null || Number.isNaN(Number(sq))) continue;
+      const k = JSON.stringify({ s: String(sid), q: Number(sq) });
       if (!seen.has(k)) { seen.add(k); uniq.push(JSON.parse(k)); }
     }
     return this.db.prepare(`

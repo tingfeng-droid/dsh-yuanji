@@ -6,7 +6,7 @@ import path from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { RecallStore } from '../src/store.js';
 import { search } from '../src/search.js';
-import { requestEmbeddings, VectorSidecar, closeAllSemanticEngines } from '../src/semantic.js';
+import { requestEmbeddings, VectorSidecar, SemanticEngine, closeAllSemanticEngines } from '../src/semantic.js';
 import { makeTempDir } from './helpers/env.mjs';
 
 /** 启动本地假 HTTP embedding 服务：handler(ctx) 自定义返回 status/body/delay。 */
@@ -369,4 +369,70 @@ test('查询与文档中的凭据在发往 embedding HTTP 前与写 sidecar 前�
   // 侧车文件原始字节中也不得包含未打码密钥
   const sideBytes = fs.readFileSync(sidecarPath);
   assert.equal(sideBytes.includes(Buffer.from(secret, 'utf8')), false, 'sidecar 文件中不得包含明文密钥');
+});
+
+test('自定义 model/endpoint/apiKey 原样透传、模型维度切换隔离跳过与孤儿向量限量清理', async (t) => {
+  const dir = makeTempDir(t);
+  const dbPath = path.join(dir, 'dim.sqlite');
+  const sidecarPath = path.join(dir, 'dim-vectors.sqlite');
+  const store = new RecallStore(dbPath);
+  t.after(() => store.close());
+  seedSession(store, 'sDim', [{ seq: 1, type: 'user/message', time: 1000, text: '查询锚词 维度测试段落' }]);
+
+  // 1) 自定义 model='my-custom-model-v2' + 自定义 Ollama 子路径端点 + 自定义 apiKey
+  const fO = await startFakeServer(t, (rec) => {
+    const inputs = rec.body.input ?? [];
+    return { status: 200, body: { embeddings: inputs.map((s) => String(s).includes('查询锚词') && s.length < 10 ? [1, 0] : [1, 0]) } };
+  });
+  const cfgO = {
+    enabled: true, apiType: 'ollama', endpoint: fO.url + '/custom-ns/api', model: 'my-custom-model-v2',
+    apiKey: 'custom-key-abc', dbPath: sidecarPath, topK: 10,
+  };
+  const rO = await search(store, { query: '查询锚词', semanticConfig: cfgO });
+  assert.equal(rO.semantic.used, true);
+  assert.equal(rO.semantic.model, 'my-custom-model-v2');
+  assert.ok(fO.requests.length >= 1);
+  assert.ok(fO.requests.every((r) => r.url === '/custom-ns/api/embed' && r.body.model === 'my-custom-model-v2' && r.headers.authorization === 'Bearer custom-key-abc'));
+
+  // 2) 同一侧车切到 4 维 OpenAI 模型：旧 model 的 2 维向量不会被跨模型误用；往新 model 塞入错误维度 3 维向量也安全跳过
+  const vdb = new VectorSidecar(sidecarPath);
+  // 往新 model 写一条 3 维脏向量（模拟外部污染/异常），读取时与查询 4 维不一致应跳过
+  vdb.upsertMany([{ session_id: 'sDim', seq: 1, text_hash: 'wrong-dim', vec: new Float32Array([1, 2, 3]) }], 'my-4dim-model');
+  // 往新 model 塞入一条孤儿行（主库不存在的 session_id），验证限量孤儿清理会删掉它
+  vdb.upsertMany([{ session_id: 'ghost-nonexistent-session', seq: 99, text_hash: 'orphanhash', vec: new Float32Array([1, 0, 0, 0]) }], 'my-4dim-model');
+  vdb.close();
+
+  const f4 = await startFakeServer(t, (rec) => {
+    const inputs = rec.body.input ?? [];
+    const data = inputs.map((t, i) => ({ index: i, embedding: String(t).includes('查询锚词') ? [1, 0, 0, 0] : [0.9, 0.1, 0, 0] }));
+    return { status: 200, body: { data } };
+  });
+  const engine = new SemanticEngine({
+    mainDbPath: dbPath,
+    config: { enabled: true, apiType: 'openai', endpoint: f4.url + '/v1', model: 'my-4dim-model', apiKey: 'k4', dbPath: sidecarPath },
+  });
+  t.after(() => engine.close());
+  const baseVisible = await store.querySessions({ includeSubagents: true });
+  const r4 = await search(store, {
+    query: '查询锚词',
+    semanticEngine: engine,
+    semanticConfig: engine.config,
+  });
+  assert.equal(r4.semantic.used, true);
+  assert.equal(r4.semantic.model, 'my-4dim-model');
+  assert.ok(r4.hits.some((h) => h.sessionId === 'sDim'));
+  // 主库升 schema / 语义切换不得删掉向量 sidecar 文件，model='my-custom-model-v2' 的 2 维缓存仍在
+  const vdbAfter = new VectorSidecar(sidecarPath);
+  const oldStillThere = vdbAfter.oldestKeysForModel('my-custom-model-v2', 10);
+  const orphanGone = vdbAfter.oldestKeysForModel('my-4dim-model', 100).every((r) => r.session_id !== 'ghost-nonexistent-session');
+  vdbAfter.close();
+  assert.ok(oldStillThere.length >= 1, '切换模型不得删除其它模型的向量缓存');
+  assert.ok(orphanGone, '主库已不存在的孤儿向量行应被限量清理删除');
+
+  // 3) 显式检查 cross-dim 不计算 cosine：qVec 4 维、侧车 3 维脏数据不会导致 NaN 或抛错
+  const direct = await engine.rerank({
+    query: '查询锚词', kws: ['查询锚词'], visible: baseVisible.slice(0, 1), store, limit: 10, offset: 0,
+    semanticParam: 'auto', querySessionsFn: (f) => store.querySessions(f), sessionFilter: { includeSubagents: true },
+  });
+  assert.ok(typeof direct.semantic.used === 'boolean');
 });

@@ -225,6 +225,28 @@ export class VectorSidecar {
     return out;
   }
 
+  /** 限量清理孤儿向量行：返回当前 model 最旧的至多 limit 行供调用方回查主库。 */
+  oldestKeysForModel(model, limit = 200) {
+    this.open();
+    return this.db.prepare('SELECT session_id, seq FROM vectors WHERE model = ? ORDER BY updated_at ASC LIMIT ?')
+      .all(model, Math.min(Math.max(1, Math.floor(limit)), 1000));
+  }
+
+  deleteKeys(keys, model) {
+    if (!keys.length) return 0;
+    this.open();
+    const del = this.db.prepare('DELETE FROM vectors WHERE session_id = ? AND seq = ? AND model = ?');
+    this.db.exec('BEGIN IMMEDIATE');
+    try {
+      for (const k of keys) del.run(k.session_id, k.seq, model);
+      this.db.exec('COMMIT');
+      return keys.length;
+    } catch (e) {
+      try { this.db.exec('ROLLBACK'); } catch {}
+      throw e;
+    }
+  }
+
   close() {
     if (this.db) { try { this.db.close(); } catch {} this.db = null; }
     this._closed = true;
@@ -243,6 +265,7 @@ export class SemanticEngine {
     this.fetchImpl = fetchImpl;
     this.sidecar = null;
     this.circuitOpenUntil = 0;
+    this._lastPruneAt = 0;
   }
 
   #mapReason(e) {
@@ -351,6 +374,20 @@ export class SemanticEngine {
         }
       }
       if (toWrite.length) this.sidecar.upsertMany(toWrite, model);
+
+      // 4c) 限量孤儿向量清理（每次语义检索最多扫最旧 200 行、10 分钟节流一次，绝不影响检索结果与主流程）
+      if (now - this._lastPruneAt >= 600000 && typeof store.getDocsByKeys === 'function') {
+        this._lastPruneAt = now;
+        try {
+          const oldest = this.sidecar.oldestKeysForModel(model, 200);
+          if (oldest.length) {
+            const found = await store.getDocsByKeys(oldest.map((r) => ({ session_id: r.session_id, seq: r.seq })));
+            const alive = new Set(found.map((r) => `${r.session_id}\u0000${r.seq}`));
+            const orphans = oldest.filter((r) => !alive.has(`${r.session_id}\u0000${r.seq}`));
+            if (orphans.length) this.sidecar.deleteKeys(orphans, model);
+          }
+        } catch { /* 孤儿清理失败不影响检索 */ }
+      }
 
       // 4) 语义候选 = 上述词法候选文档向量 + 侧车里与查询向量 cosine 最近但不在词法候选里的补充候选
       const docCos = [];
