@@ -1,25 +1,64 @@
-// 增量同步：枚举 → 指纹比对 → 只重读变化的会话 → 整会话重建索引。
-// 源无关：P1 用 FileSessionSource，P2 宿主内用 ServiceSessionSource（官方读取契约）。
+// 增量同步（M1：内容指纹 + 子代理 origin 门禁写库与一次性存量补正；M2 扩展 stat 快筛与 append 增量）。
+// 所有 store 方法一律 await，兼容同步 RecallStore 与 Worker RPC store 代理。
 
+import crypto from 'node:crypto';
 import { buildDocs } from './extract.js';
+import { effectiveDelegationDepth } from './session-gate.js';
+
+export function sha256Hex(buf) {
+  return crypto.createHash('sha256').update(buf).digest('hex');
+}
+
+/** 已处理事件前缀哈希：header 核心字段 + 前 count 条事件的确定性 JSON 序列化滚动 sha256。 */
+export function hashEventPrefix(header, events, count) {
+  const h = crypto.createHash('sha256');
+  h.update(JSON.stringify({
+    cwd: header?.cwd ?? '',
+    createdAt: header?.createdAt ?? 0,
+    parentSession: header?.parentSession ?? header?.parent_session ?? '',
+    origin: header?.origin ?? '',
+    delegationDepth: Number(header?.delegationDepth ?? 0) || 0,
+  }));
+  h.update('\n');
+  const n = Math.min(count, events.length);
+  for (let i = 0; i < n; i++) {
+    h.update(JSON.stringify(events[i]));
+    h.update('\n');
+  }
+  return h.digest('hex');
+}
+
+export function delegationForHeader(header) {
+  return effectiveDelegationDepth(header);
+}
+
+/** 从可用的 sessionQuery / entry 列表获取带 origin 的会话头（用于 originGateBackfillV1）。 */
+async function collectSessionHeaders(source, entries, opts) {
+  if (typeof opts.listSessionRecords === 'function') {
+    try { return await opts.listSessionRecords(); } catch { /* 降级 */ }
+  }
+  if (source?.sq && typeof source.sq.listSessions === 'function') {
+    try { return await source.sq.listSessions(); } catch { /* 降级 */ }
+  }
+  const fromEntries = (entries ?? []).filter((e) => e?.header?.origin !== undefined || e?.header?.id).map((e) => ({ header: e.header }));
+  return fromEntries.length ? fromEntries : null;
+}
 
 /**
- * @param {object} store RecallStore
- * @param {object} source {list(), read(entry)}
- * @param {object} opts {onProgress, batchSize}
+ * @param {object} store RecallStore 或 worker store 代理
+ * @param {object} source {list(opts?), read(entry)}
+ * @param {object} opts {onProgress, batchSize, listSessionRecords, skipBackfill}
  */
 export async function sync(store, source, opts = {}) {
   const t0 = Date.now();
-  const entries = await source.list();
-  const known = store.fingerprints();
+  const entries = await source.list(opts.sourceListOpts);
+  const known = await store.fingerprints();
   const seen = new Set();
   let added = 0, updated = 0, skipped = 0, failed = 0, partial = 0;
   const failures = [];
 
   for (const entry of entries) {
-    // 指纹预检（只 stat，不解压）：dirId 即会话 id 是宿主命名约定；
-    // 若历史上 header.id 与 dirId 不一致，此处必不命中，会走读取路径，正确性不受影响。
-    if (known.get(entry.dirId) === entry.fingerprint) {
+    if (known.get(entry.dirId) === entry.fingerprint && entry.fingerprint != null) {
       seen.add(entry.dirId);
       skipped++;
       continue;
@@ -37,16 +76,16 @@ export async function sync(store, source, opts = {}) {
     const fp = data.fingerprint ?? entry.fingerprint;
     if (known.get(id) === fp) { skipped++; continue; }
     const docs = buildDocs(data.events);
-    // 修 B13：标题入检索语料（标题独占内容可达）；null 标题（读不出）不建文档
     if (typeof data.title === 'string' && data.title) {
       docs.push({ seq: -1, type: 'session/title', time: data.header.createdAt ?? 0, text: data.title });
     }
-    store.replaceSession({
+    await store.replaceSession({
       sessionId: id,
       cwd: data.header.cwd ?? '',
       createdAt: data.header.createdAt ?? 0,
       parentSession: data.header.parentSession ?? '',
-      delegationDepth: data.header.delegationDepth ?? 0,
+      delegationDepth: delegationForHeader(data.header),
+      origin: data.header.origin,
       title: data.title ?? null,
       fingerprint: fp,
       eventCount: data.events.length,
@@ -61,13 +100,22 @@ export async function sync(store, source, opts = {}) {
 
   let removed = 0;
   for (const id of known.keys()) {
-    if (!seen.has(id)) { store.removeSession(id); removed++; }
+    if (!seen.has(id)) { await store.removeSession(id); removed++; }
+  }
+
+  // 存量 delegation_depth=0 但 origin='subagent' 行一次性幂等补正（不触发全量重读正文）
+  if (!opts.skipBackfill && (await store.getMeta('originGateBackfillV1')) !== '1') {
+    const records = await collectSessionHeaders(source, entries, opts);
+    if (records) {
+      await store.backfillOriginGate(records);
+      await store.setMeta('originGateBackfillV1', '1');
+    }
   }
 
   const elapsedMs = Date.now() - t0;
-  store.setMeta('lastSyncAt', Date.now());
-  store.setMeta('totalSessions', entries.length);
-  store.setMeta('lastSyncMs', elapsedMs);
-  store.setMeta('partialSessions', partial);
+  await store.setMeta('lastSyncAt', Date.now());
+  await store.setMeta('totalSessions', entries.length);
+  await store.setMeta('lastSyncMs', elapsedMs);
+  await store.setMeta('partialSessions', partial);
   return { added, updated, removed, skipped, failed, partial, total: entries.length, elapsedMs, failures };
 }

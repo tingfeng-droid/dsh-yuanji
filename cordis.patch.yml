@@ -1,6 +1,13 @@
-# dsh-tingfeng2 bundle patch：把会话检索插件插入 profile 名单。
+# dsh-yuanji（原迹）bundle patch：把会话检索插件插入 profile 名单。
 # 仅宿主侧（无 dsh.client 半边），不向前端投递代码。
-# 官方实验包与 palimpsest 的条目不在这里动——关旧是 P3 单独步骤。
+# 语义向量增强（semantic）默认关闭（enabled: false），不写死模型。
+# 明天实机开启示例（如需在 patch 中显式配置，取消下面 config 注释并确认 model 为本机已拉取模型）：
+#     config:
+#       semantic:
+#         enabled: true
+#         apiType: 'ollama'                # 或 'openai'
+#         endpoint: 'http://127.0.0.1:11434'
+#         model: 'granite-embedding:278m'  # 按本机实际模型改，也可用 OpenAI 兼容端点模型如 bge-m3
 - insert:
-    - id: dsh-tingfeng2
-      name: 'dsh-tingfeng2'
+    - id: dsh-yuanji
+      name: 'dsh-yuanji'

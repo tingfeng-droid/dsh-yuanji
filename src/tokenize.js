@@ -8,7 +8,7 @@ const CJK_RUN = /[㐀-䶿一-鿿豈-﫿]+/g;
 const CJK_CHAR = /[㐀-䶿一-鿿豈-﫿]/;
 const FULLWIDTH = /[！-～]/g;
 const LONE_SURROGATE = /[\ud800-\udbff](?![\udc00-\udfff])|(?<![\ud800-\udbff])[\udc00-\udfff]/g;
-const NON_WORD = /[^㐀-䶿一-鿿豈-﫿A-Za-z0-9\s]/u;
+const NON_WORD = /[^㐀-䶿一-鿿豈-﫿A-Za-z0-9\s._-]/u; // 放行 '.' '_' '-'（文件名/蛇形/连字符）；其余符号如 '+' 仍判 risky（C++ 走精确子串）
 const REPLACEMENT_CHAR = String.fromCharCode(0xfffd); // U+FFFD（R2-11：杜绝误用 U+FEFF）
 
 // 零宽/方向标记剥离表（用码点构造，避免不可见字面量误写）：200B-200F、202A-202E、2060、180E、FEFF。

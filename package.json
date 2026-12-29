@@ -1,7 +1,7 @@
 {
-  "name": "dsh-tingfeng2",
-  "version": "0.5.0",
-  "description": "DSH 会话检索插件：旁路持久索引 + 中文双字滑窗召回 + 子串兜底。官方包零改动，只消费宿主读取契约。",
+  "name": "dsh-yuanji",
+  "version": "0.6.0",
+  "description": "原迹（dsh-yuanji）DSH 历史会话检索插件：旁路持久索引 + 中文双字滑窗召回 + 子串兜底 + 可选语义增强（默认关）。官方包零改动，只消费宿主读取契约。",
   "type": "module",
   "license": "SEE LICENSE IN LICENSE",
   "author": "tingfeng-droid",
@@ -14,6 +14,9 @@
     "url": "https://github.com/tingfeng-droid/dsh-tingfeng2/issues"
   },
   "main": "src/plugin.js",
+  "scripts": {
+    "test": "node --no-warnings --test \"test/**/*.test.js\""
+  },
   "exports": {
     ".": "./src/plugin.js"
   },

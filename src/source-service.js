@@ -22,6 +22,10 @@ export class ServiceSessionSource {
       return {
         dirId: id,
         file: fe?.file ?? null,
+        size: fe?.size,
+        mtimeMs: fe?.mtimeMs,
+        header: r.header,
+        live: r.live,
         fingerprint: fe ? fe.fingerprint : `live:${id}:${Date.now()}`,
       };
     });

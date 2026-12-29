@@ -8,8 +8,15 @@ function joinText(parts) {
   return parts.map((p) => (typeof p === 'string' ? p.trim() : '')).filter(Boolean).join('\n');
 }
 
-function isRecallName(name) {
-  return /^recall_/.test(String(name ?? ''));
+// 防自污染精确名单（不用前缀正则，避免误杀第三方 recall_custom_other 等工具）：
+// 同时屏蔽本族历史旧名 recall_* 与新名 yuanji_* 共 8 个精确工具名。
+export const SELF_TOOL_NAMES = new Set([
+  'recall_search', 'recall_read', 'recall_list', 'recall_restore',
+  'yuanji_search', 'yuanji_read', 'yuanji_list', 'yuanji_restore',
+]);
+
+export function isRecallName(name) {
+  return SELF_TOOL_NAMES.has(String(name ?? ''));
 }
 
 function blockText(block) {
@@ -26,8 +33,8 @@ function blockText(block) {
   }
 }
 
-// 0.3.0 / R10-4：message content 数组内 type:'tool-call' 块若是本插件 recall_* 族
-// （含 recall_search/read/list/restore），先从内容里剔除再入索引——否则 assistant 正文里的
+// 0.3.0 / R10-4：message content 数组内 type:'tool-call' 块若是本插件本族工具
+// （含新旧 8 个精确名），先从内容里剔除再入索引——否则 assistant 正文里的
 // 自产调用名+参数不经 event 级 provenance 跳过，会把检索摘录回声再写回索引。
 function filterRecallBlocks(content) {
   if (!Array.isArray(content)) return content;
