@@ -4,6 +4,7 @@
 
 import { buildMatch, keywordsOf, isRisky, foldWidth, stripZeroWidth, sanitizeSurrogates, normalizeForRedact } from './tokenize.js';
 import { privacyFilter, redactDeep } from './privacy.js';
+import { getSharedSemanticEngine } from './semantic.js';
 
 const DEFAULT_MAX_RUNES = 120;
 
@@ -154,7 +155,10 @@ export async function search(store, opts = {}) {
     lastSyncError: (await store.getMeta('lastSyncError')) || '',
   };
   const semanticCfg = opts.semanticConfig ?? {};
-  const defaultSemanticStatus = { used: false, reason: semanticCfg.enabled === true ? 'off' : 'disabled' };
+  const defaultSemanticStatus = {
+    used: false,
+    reason: semanticCfg.enabled !== true ? 'disabled' : (opts.semantic === 'off' ? 'off' : 'unavailable'),
+  };
   const base = {
     hits: [], total: 0, fallbackUsed: risky, matchMode: risky ? 'substring' : (operator === 'AND' ? 'AND' : 'OR'),
     sortBy: sortMode, semantic: defaultSemanticStatus, nextOffset: null, coverage,
@@ -289,7 +293,6 @@ export async function search(store, opts = {}) {
   }
 
   let candidateIds = [...groups.keys()];
-  if (!candidateIds.length) return { ...base, fallbackUsed, matchMode };
 
   // 活跃排除的额外 mtime 来源（可选 activeMtimes 映射 session_id -> mtimeMs）
   let exList = excludeList;
@@ -345,14 +348,28 @@ export async function search(store, opts = {}) {
   let { visible, hidden, unreadable, hiddenIds, unreadableIds } = privacyFilter(entries, unreadableSet);
 
   let semanticStatus = defaultSemanticStatus;
-  if (opts.semanticEngine && typeof opts.semanticEngine.rerank === 'function') {
-    // M3 注入语义引擎；失败在引擎内部 fail-open
-    const fused = await opts.semanticEngine.rerank({
-      query, kws, visible, store, limit, offset, semanticParam: opts.semantic,
-      querySessionsFn: (f) => store.querySessions(f),
+  if (semanticCfg.enabled === true && opts.semantic !== 'off') {
+    const engine = opts.semanticEngine ?? getSharedSemanticEngine({
+      mainDbPath: store.dbPath ?? (semanticCfg.dbPath ? `${semanticCfg.dbPath}.main` : undefined),
+      config: semanticCfg,
     });
-    visible = fused.visible;
-    semanticStatus = fused.semantic;
+    if (engine && typeof engine.rerank === 'function') {
+      const fused = await engine.rerank({
+        query, kws, visible, store, limit, offset, semanticParam: opts.semantic,
+        querySessionsFn: (f) => store.querySessions(f),
+        sessionFilter: {
+          includeSubagents: includeSubagents === true,
+          cwd, dateFrom, dateTo,
+          excludeSessionIds: exList,
+          excludeActive: excludeActive === true,
+          activeWindowMinutes: activeWindowMin,
+          activeSinceMs,
+          activeRootId: opts.activeRootSessionId ?? (typeof excludeSession === 'string' ? excludeSession : undefined),
+        },
+      });
+      visible = fused.visible;
+      semanticStatus = fused.semantic;
+    }
   }
 
   const total = visible.length;
@@ -391,7 +408,15 @@ export async function search(store, opts = {}) {
   for (const item of page) {
     const sid = item.sessionId;
     const sess = sessionMap.get(sid) ?? item.session ?? {};
-    const rawDocs = (docsBySession.get(sid) ?? []).map((d) => {
+    const baseDocs = docsBySession.get(sid) ?? [];
+    const mergedDocs = [...baseDocs];
+    for (const sd of item._semanticDocs ?? []) {
+      if (!mergedDocs.some((x) => x.seq === sd.seq)) mergedDocs.push({ ...sd, raw_text: sd.raw_text ?? sd.text ?? '', session_id: sid, score: 0 });
+    }
+    const docSource = (item.semanticOnly && item._semanticDocs?.length)
+      ? item._semanticDocs.map((sd) => ({ ...sd, raw_text: sd.raw_text ?? sd.text ?? '', score: 0 }))
+      : mergedDocs;
+    const rawDocs = docSource.map((d) => {
       const normRaw = normForKw(d.raw_text);
       let kh = 0;
       for (const nk of normKws) if (normRaw.includes(nk)) kh++;

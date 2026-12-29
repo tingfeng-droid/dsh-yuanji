@@ -9,7 +9,7 @@ const RPC_METHODS = [
   'removeSession', 'backfillOriginGate', 'fingerprints', 'sessionSyncMeta',
   'counts', 'setMeta', 'setMetas', 'getMeta', 'querySessions', 'getDocsByKeys',
   'ftsAll', 'ftsGroups', 'ftsSessions', 'substringSessions', 'substringGroups', 'substringAllMulti',
-  'ftsSessionDocs', 'substringSessionDocsAny', 'ftsSessionDocsBatch', 'substringSessionDocsBatch',
+  'ftsSessionDocs', 'substringSessionDocsAny', 'ftsSessionDocsBatch', 'substringSessionDocsBatch', 'listDocsPage',
 ];
 
 function sleep(ms) {

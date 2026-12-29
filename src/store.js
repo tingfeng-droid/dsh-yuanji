@@ -517,6 +517,13 @@ export class RecallStore {
     `).all(JSON.stringify(uniq));
   }
 
+  /** 供语义 autoIndex 侧车预建按主键 rowid 有界分页取样（显式列名、无 SELECT *）。 */
+  listDocsPage(opts = {}) {
+    const limit = Math.min(Math.max(1, Math.floor(Number(opts.limit) || 200)), 2000);
+    const offset = Math.max(0, Math.floor(Number(opts.offset) || 0));
+    return this.db.prepare('SELECT session_id, seq, type, time, raw_text FROM docs WHERE seq <> -1 ORDER BY rowid DESC LIMIT ? OFFSET ?').all(limit, offset);
+  }
+
   counts() {
     return this._stmts.counts.get();
   }

@@ -4,6 +4,7 @@
 import { parentPort, workerData } from 'node:worker_threads';
 import { RecallStore } from './store.js';
 import { search } from './search.js';
+import { getSharedSemanticEngine, closeAllSemanticEngines } from './semantic.js';
 
 const store = new RecallStore(workerData.dbPath);
 const semanticConfig = workerData.semanticConfig ?? {};
@@ -13,7 +14,7 @@ const ALLOWED = new Set([
   'removeSession', 'backfillOriginGate', 'fingerprints', 'sessionSyncMeta',
   'counts', 'setMeta', 'setMetas', 'getMeta', 'querySessions', 'getDocsByKeys',
   'ftsAll', 'ftsGroups', 'ftsSessions', 'substringSessions', 'substringGroups', 'substringAllMulti',
-  'ftsSessionDocs', 'substringSessionDocsAny', 'ftsSessionDocsBatch', 'substringSessionDocsBatch',
+  'ftsSessionDocs', 'substringSessionDocsAny', 'ftsSessionDocsBatch', 'substringSessionDocsBatch', 'listDocsPage',
 ]);
 
 let closing = false;
@@ -24,6 +25,7 @@ async function handle(msg) {
     if (method === 'close') {
       if (!closing) {
         closing = true;
+        try { await closeAllSemanticEngines(); } catch { /* 忽略 */ }
         try { store.close(); } catch { /* 已关 */ }
       }
       parentPort.postMessage({ id, ok: true, result: true });
@@ -33,7 +35,11 @@ async function handle(msg) {
     if (closing) throw new Error('store is closing');
     let result;
     if (method === 'search') {
-      result = await search(store, { ...args[0], semanticConfig });
+      const opts = { ...args[0] };
+      const semEngine = semanticConfig?.enabled === true
+        ? getSharedSemanticEngine({ mainDbPath: workerData.dbPath, config: semanticConfig })
+        : undefined;
+      result = await search(store, { ...opts, semanticConfig, semanticEngine: opts.semanticEngine ?? semEngine });
     } else if (ALLOWED.has(method) && typeof store[method] === 'function') {
       result = await store[method](...args);
     } else {

@@ -14,6 +14,7 @@ import { sync } from './sync.js';
 import { search } from './search.js';
 import { buildToolSpecs, createToolExecutors, OUTPUT } from './tools.js';
 import { createWorkerStore } from './worker-store.js';
+import { getSharedSemanticEngine, closeAllSemanticEngines } from './semantic.js';
 
 export const name = 'yuanji';
 export const inject = ['tools', 'sessionQuery'];
@@ -81,9 +82,12 @@ export function apply(ctx, config = {}) {
   const timer = setInterval(runSync, intervalMs);
   timer.unref?.();
 
+  const localSemEngine = !workerClient && config.semantic?.enabled === true
+    ? getSharedSemanticEngine({ mainDbPath: dbPath, config: config.semantic })
+    : undefined;
   const searchFn = workerClient
     ? (opts) => workerClient.runSearch(opts)
-    : (opts) => search(store, { ...opts, semanticConfig: config.semantic, semanticEngine: opts.semanticEngine });
+    : (opts) => search(store, { ...opts, semanticConfig: config.semantic, semanticEngine: opts.semanticEngine ?? localSemEngine });
   const executors = createToolExecutors({ store, ctx, searchFn, isDisposed: () => disposed });
 
   const toolDisposers = [];
@@ -122,9 +126,10 @@ export function apply(ctx, config = {}) {
       await bounded(runDisposers(), BUDGET_MS - (Date.now() - cleanupStart), undefined);
     })();
 
-    cleanupPromise = bounded(mainJob, BUDGET_MS, undefined).then(() => {
+    cleanupPromise = bounded(mainJob, BUDGET_MS, undefined).then(async () => {
       // 双保险：确保本地 store 已关、worker 已触发 close
       if (localStore && !config.store) { try { localStore.close(); } catch { /* 已关 */ } }
+      if (localSemEngine) { try { localSemEngine.close(); } catch { /* 已关 */ } }
     });
     return cleanupPromise;
   }
