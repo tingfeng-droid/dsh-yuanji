@@ -7,11 +7,11 @@
   "author": "tingfeng-droid",
   "repository": {
     "type": "git",
-    "url": "git+https://github.com/tingfeng-droid/dsh-tingfeng2.git"
+    "url": "git+https://github.com/tingfeng-droid/dsh-yuanji.git"
   },
-  "homepage": "https://github.com/tingfeng-droid/dsh-tingfeng2#readme",
+  "homepage": "https://github.com/tingfeng-droid/dsh-yuanji#readme",
   "bugs": {
-    "url": "https://github.com/tingfeng-droid/dsh-tingfeng2/issues"
+    "url": "https://github.com/tingfeng-droid/dsh-yuanji/issues"
   },
   "main": "src/plugin.js",
   "scripts": {
