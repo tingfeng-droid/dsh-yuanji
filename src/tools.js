@@ -64,7 +64,7 @@ export function buildToolSpecs() {
         '原迹历史会话库检索：检索 DSH 历史会话记录（支持关键词全文与可选语义增强，命中后用 yuanji_read 读完整上下文），返回命中会话与原文片段。' +
         '注意：本工具检索的是历史会话原文库，与压缩摘要还原工具 recall、长期记忆工具 mnemon_recall 不同，不是当前上下文摘要。' +
         '已知文件名、函数名、报错文本、某个决定或专有名词时用它直接定位；多个关键词默认 AND（会话级，摘录优先挑同条全词共现），可设 op=OR；' +
-        '单字中文或特殊符号自动走原文子串兜底。默认按相关度排序（sortBy=relevance），可选 sortBy=time 纯时间倒序；' +
+        '单字中文或特殊符号自动走原文子串兜底（C++、C# 等含字母与 +/# 的词按大小写精确匹配，不会误中小写 c++ 变量）。默认按相关度排序（sortBy=relevance），可选 sortBy=time 纯时间倒序；' +
         '默认排除子代理会话与当前提问会话自身，excludeActive=true（默认 false）才额外排除近期活跃会话与父子派生会话。' +
         'content 为 JSON 字符串，含 fallbackUsed、matchMode、semantic、total、nextOffset、hits 等字段。',
       parameters: {

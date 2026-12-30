@@ -10,7 +10,7 @@
 import { DatabaseSync } from 'node:sqlite';
 import fs from 'node:fs';
 import path from 'node:path';
-import { normalizeText, foldWidth, stripZeroWidth, sanitizeSurrogates, normalizeForRedact } from './tokenize.js';
+import { normalizeText, foldWidth, stripZeroWidth, sanitizeSurrogates, normalizeForRedact, normalizeSubTerm, isCaseSensitiveSubTerm } from './tokenize.js';
 import { redactDeep } from './privacy.js';
 import { effectiveDelegationDepth } from './session-gate.js';
 
@@ -52,9 +52,16 @@ export class RecallStore {
     fs.mkdirSync(path.dirname(dbPath), { recursive: true });
     this.dbPath = dbPath;
     this.db = new DatabaseSync(dbPath);
-    this.db.exec('PRAGMA journal_mode = WAL; PRAGMA synchronous = NORMAL;');
-    this.#guard();
-    this.#migrate();
+    try {
+      // 先做只读 guard（不写 journal_mode，避免在陌生外库上产生 WAL/SHM 或改动文件字节），通过后再设 WAL。
+      this.#guard();
+      this.db.exec('PRAGMA journal_mode = WAL; PRAGMA synchronous = NORMAL;');
+      this.#migrate();
+    } catch (err) {
+      // 构造失败（如外来 application_id 拒开、文件非 SQLite）必须立刻释放句柄，否则 Windows 下文件锁残留。
+      try { this.db.close(); } catch {}
+      throw err;
+    }
   }
 
   #guard() {
@@ -330,19 +337,23 @@ export class RecallStore {
   }
 
   #normTerm(t) {
-    return stripZeroWidth(foldWidth(sanitizeSurrogates(String(t)))).toLowerCase();
+    return normalizeSubTerm(t);
+  }
+
+  #subCond(t, col) {
+    return (isCaseSensitiveSubTerm(t) || !/[A-Za-z0-9]/u.test(t)) ? `instr(${col}, ?) > 0` : `instr(lower(${col}), ?) > 0`;
   }
 
   substringSessions(term) {
     const t = this.#normTerm(term);
     if (!t) return [];
-    return this.db.prepare('SELECT DISTINCT session_id FROM docs WHERE instr(lower(raw_text), ?) > 0').all(t).map((r) => r.session_id);
+    return this.db.prepare(`SELECT DISTINCT session_id FROM docs WHERE ${this.#subCond(t, 'raw_text')}`).all(t).map((r) => r.session_id);
   }
 
   substringGroups(term, sessionIds) {
     const t = this.#normTerm(term);
     if (!t) return [];
-    const where = /[A-Za-z0-9]/u.test(t) ? 'instr(lower(raw_text), ?) > 0' : 'instr(raw_text, ?) > 0';
+    const where = this.#subCond(t, 'raw_text');
     if (sessionIds) {
       if (!sessionIds.length) return [];
       return this.db.prepare(`
@@ -356,7 +367,7 @@ export class RecallStore {
   substringAllMulti(terms, op = 'AND', sessionIds) {
     const clean = terms.map((t) => this.#normTerm(t)).filter(Boolean);
     if (!clean.length) return [];
-    const cond = clean.map(() => 'instr(lower(raw_text), ?) > 0').join(op === 'OR' ? ' OR ' : ' AND ');
+    const cond = clean.map((t) => this.#subCond(t, 'raw_text')).join(op === 'OR' ? ' OR ' : ' AND ');
     if (sessionIds) {
       if (!sessionIds.length) return [];
       return this.db.prepare(`
@@ -455,7 +466,7 @@ export class RecallStore {
     const f = this.#docFilter(filter);
     const clean = terms.map((t) => this.#normTerm(t)).filter(Boolean);
     if (!clean.length) return [];
-    const cond = clean.map(() => 'instr(lower(d.raw_text), ?) > 0').join(' OR ');
+    const cond = clean.map((t) => this.#subCond(t, 'd.raw_text')).join(' OR ');
     return this.db.prepare(`
       SELECT session_id, seq, type, time, raw_text, 0.0 AS score
       FROM docs WHERE (${cond}) AND session_id = ?${f.sql} ORDER BY time DESC, seq DESC LIMIT ?
@@ -483,7 +494,7 @@ export class RecallStore {
     const clean = terms.map((t) => this.#normTerm(t)).filter(Boolean);
     if (!clean.length || !sessionIds.length) return [];
     const f = this.#docFilter(filter);
-    const exprFor = (t) => (/[A-Za-z0-9]/u.test(t) ? 'instr(lower(d.raw_text), ?) > 0' : 'instr(d.raw_text, ?) > 0');
+    const exprFor = (t) => this.#subCond(t, 'd.raw_text');
     const cond = clean.map(exprFor).join(' OR ');
     const caseSum = clean.map((t) => `(CASE WHEN ${exprFor(t)} THEN 1 ELSE 0 END)`).join(' + ');
     const ph = sessionIds.map(() => '?').join(',');
@@ -551,6 +562,7 @@ export class RecallStore {
   }
 
   close() {
-    this.db.close();
+    if (!this.db) return;
+    try { this.db.close(); } catch {}
   }
 }

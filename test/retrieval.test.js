@@ -61,6 +61,61 @@ test('标识符/文件名走 FTS 不降级且精确短语；C++ 不误召字母 
   assert.equal(r4.hits.length, 0, '不返回无关段');
 });
 
+test('C++ / C# 子串大小写敏感：不误中小写 c++ 变量，kwHits/摘录/not/Worker 调用口径一致', async (t) => {
+  const dir = makeTempDir(t);
+  const store = new RecallStore(path.join(dir, 'db.sqlite'));
+  t.after(() => store.close());
+  seedSession(store, 's-lang', [{ seq: 1, type: 'user/message', time: 1000, text: '底层模块用 C++ 编写编译链' }]);
+  seedSession(store, 's-cpp17', [{ seq: 1, type: 'user/message', time: 2000, text: '升级到 C++17 标准支持并发' }]);
+  seedSession(store, 's-var-only', [{ seq: 1, type: 'user/message', time: 3000, text: '代码里只有小写 c++ 自增变量写法 c++ i' }]);
+  seedSession(store, 's-both', [{ seq: 1, type: 'user/message', time: 4000, text: '先讲 c++ 自增，再讲语言 C++ 的模板' }]);
+  seedSession(store, 's-csharp', [{ seq: 1, type: 'user/message', time: 1500, text: '后端服务用 C# 开发' }]);
+  seedSession(store, 's-csharp-lower', [{ seq: 1, type: 'user/message', time: 1600, text: '字符串里只是 c# 小写标签' }]);
+
+  const rCpp = await search(store, { query: 'C++' });
+  assert.equal(rCpp.matchMode, 'substring');
+  assert.equal(rCpp.total, 3);
+  assert.deepEqual(rCpp.hits.map((h) => h.sessionId).sort(), ['s-both', 's-cpp17', 's-lang'], 'C++ 不得召回只含 c++ 的会话');
+
+  const rLower = await search(store, { query: 'c++' });
+  assert.deepEqual(rLower.hits.map((h) => h.sessionId).sort(), ['s-both', 's-var-only'], '小写 c++ 查询精确匹配小写 c++');
+
+  const rCs = await search(store, { query: 'C#' });
+  assert.deepEqual(rCs.hits.map((h) => h.sessionId), ['s-csharp'], 'C# 不误中小写 c#');
+
+  // OR 多词：只含「客户机 + c++」的文档 hitKwCount 只能是 1，不能把小写 c++ 算作 C++ 命中
+  seedSession(store, 's-or-noise', [{ seq: 1, type: 'user/message', time: 5000, text: '客户机 代码里只有 c++ 自增变量' }]);
+  seedSession(store, 's-or-real', [{ seq: 1, type: 'user/message', time: 4500, text: '客户机 编译环境安装 C++ 工具链' }]);
+  const rOr = await search(store, { query: '客户机 C++', op: 'OR' });
+  const hNoise = rOr.hits.find((h) => h.sessionId === 's-or-noise');
+  const hReal = rOr.hits.find((h) => h.sessionId === 's-or-real');
+  assert.ok(hNoise && hReal);
+  assert.equal(hNoise.snippets[0].hitKwCount, 1, '只含 c++ 的 doc 不能把 C++ 计入 hitKwCount');
+  assert.equal(hReal.snippets[0].hitKwCount, 2);
+  assert.equal(rOr.hits[0].sessionId, 's-or-real', '真实双词命中应排在单词命中前');
+
+  // 会话级 AND：只有 客户机 + 小写 c++ 的会话不能被「客户机 C++」命中
+  const rAnd = await search(store, { query: '客户机 C++' });
+  assert.deepEqual(rAnd.hits.map((h) => h.sessionId), ['s-or-real']);
+
+  // snippetAround：C++ 词大小写敏感定位，不被前文大量 c++ 噪声吸走窗口
+  const noisy = 'c++ 变量自增。'.repeat(30) + '这里是真正的 C++ 语言说明锚点。';
+  const win = snippetAround(noisy, ['C++'], 40);
+  assert.ok(win.includes('C++ 语言说明锚点'), `窗口应锚定大写 C++ 而非前文小写 c++: ${win}`);
+
+  // not 排除：not='C++' 只排除真正含大写 C++ 的会话
+  seedSession(store, 's-not-cpp', [{ seq: 1, type: 'user/message', time: 6000, text: '编译变量 C++ 头文件' }]);
+  seedSession(store, 's-not-var', [{ seq: 1, type: 'user/message', time: 6001, text: '循环变量 i++ 写法讲解' }]);
+  const rNot = await search(store, { query: '变量', not: 'C++' });
+  assert.ok(rNot.hits.some((h) => h.sessionId === 's-not-var'));
+  assert.ok(!rNot.hits.some((h) => h.sessionId === 's-not-cpp'), 'not=C++ 应排除含大写 C++ 的会话');
+
+  // 普通子串查询（不含 +/#）仍保持大小写不敏感：含 '/' 走子串兜底且非 +/# 词
+  seedSession(store, 's-path-sub', [{ seq: 1, type: 'user/message', time: 7001, text: '路径 Foo/Bar 配置完成' }]);
+  const rPath = await search(store, { query: 'foo/bar' });
+  assert.ok(rPath.hits.some((h) => h.sessionId === 's-path-sub'), '普通子串词仍保持大小写不敏感');
+});
+
 test('子串路径「客户机 administrators_authorized_keys」按单文档 kwHits 重排，不被 session 计数糊弄', async (t) => {
   const dir = makeTempDir(t);
   const store = new RecallStore(path.join(dir, 'db.sqlite'));

@@ -2,7 +2,7 @@
 // 排序契约：bm25 为负分、越小越相关；sortBy='relevance'（默认）结合会话关键词覆盖 + bm25*时间衰减 + 稳定平局键；
 // sortBy='time' 为纯时间倒序。隐私：私密/null 标题失败关闭，摘录切片前后均走 normalizeForRedact + redactDeep。
 
-import { buildMatch, keywordsOf, isRisky, foldWidth, stripZeroWidth, sanitizeSurrogates, normalizeForRedact } from './tokenize.js';
+import { buildMatch, keywordsOf, isRisky, isCaseSensitiveSubTerm, foldWidth, stripZeroWidth, sanitizeSurrogates, normalizeForRedact } from './tokenize.js';
 import { privacyFilter, redactDeep } from './privacy.js';
 import { getSharedSemanticEngine } from './semantic.js';
 
@@ -56,12 +56,15 @@ export function snippetAround(rawText, keywordOrTerms, maxRunesOrOpts = DEFAULT_
   if (!terms.length || !text) return formatWindow(text, 0, Math.min(text.length, maxRunes));
 
   const hay = asciiOrFullLower(text);
+  const hayCs = foldWidth(text); // foldWidth 仅做 1:1 字符替换，长度与坐标与 text 完全一致
   const matchesByTerm = terms.map((t) => {
-    const nt = asciiOrFullLower(t);
+    const cs = isCaseSensitiveSubTerm(t);
+    const hayUse = cs ? hayCs : hay;
+    const nt = cs ? t : asciiOrFullLower(t);
     const positions = [];
     let from = 0;
-    while (from < hay.length && positions.length < 2000) {
-      const idx = hay.indexOf(nt, from);
+    while (from < hayUse.length && positions.length < 2000) {
+      const idx = hayUse.indexOf(nt, from);
       if (idx < 0) break;
       positions.push(idx);
       from = idx + Math.max(1, nt.length);
@@ -118,8 +121,8 @@ function cmpKeyDesc(a, b) {
   return 0;
 }
 
-function normForKw(text) {
-  return stripZeroWidth(foldWidth(sanitizeSurrogates(String(text)))).toLowerCase();
+function foldForKw(text) {
+  return stripZeroWidth(foldWidth(sanitizeSurrogates(String(text))));
 }
 
 function intersect(sets) {
@@ -401,7 +404,11 @@ export async function search(store, opts = {}) {
     }
   }
 
-  const normKws = kws.map((k) => normForKw(k)).filter(Boolean);
+  const kwMatchers = kws.map((k) => {
+    const folded = foldForKw(k);
+    const cs = isCaseSensitiveSubTerm(folded);
+    return { needle: cs ? folded : folded.toLowerCase(), cs };
+  }).filter((m) => m.needle);
   const maxRunes = Number.isFinite(Number(snippetMaxRunes)) ? Number(snippetMaxRunes) : DEFAULT_MAX_RUNES;
   const hits = [];
   let redacted = 0;
@@ -417,9 +424,10 @@ export async function search(store, opts = {}) {
       ? item._semanticDocs.map((sd) => ({ ...sd, raw_text: sd.raw_text ?? sd.text ?? '', score: 0 }))
       : mergedDocs;
     const rawDocs = docSource.map((d) => {
-      const normRaw = normForKw(d.raw_text);
+      const rawFolded = foldForKw(d.raw_text);
+      const lowerRaw = rawFolded.toLowerCase();
       let kh = 0;
-      for (const nk of normKws) if (normRaw.includes(nk)) kh++;
+      for (const m of kwMatchers) if ((m.cs ? rawFolded : lowerRaw).includes(m.needle)) kh++;
       const hitCountOk = kh > 0 ? 1 : 0;
       const isNonTool = d.type !== 'tool/result' ? 1 : 0;
       // 非工具且含目标词 → 3；工具结果但含目标词 → 2；其它非工具 → 1；其它 → 0

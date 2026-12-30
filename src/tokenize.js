@@ -87,6 +87,18 @@ export function isRisky(query) {
   return NON_WORD.test(q);
 }
 
+/** 含字母与 '+'/'#' 的子串词（如 C++、C#）走大小写敏感精确匹配，避免搜 C++ 误中小写 c++ 变量。 */
+export function isCaseSensitiveSubTerm(term) {
+  const s = String(term ?? '');
+  return /[A-Za-z]/u.test(s) && /[+#]/u.test(s);
+}
+
+/** 子串词归一：折半角/去零宽/净化；大小写敏感词保留原大小写，其余转小写。 */
+export function normalizeSubTerm(term) {
+  const folded = stripZeroWidth(foldWidth(sanitizeSurrogates(String(term))));
+  return isCaseSensitiveSubTerm(folded) ? folded : folded.toLowerCase();
+}
+
 export function firstKeyword(query) {
   return keywordsOf(query)[0] ?? '';
 }

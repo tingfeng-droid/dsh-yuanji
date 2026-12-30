@@ -13,7 +13,7 @@ DSH 旁路持久会话检索插件：**中文双字滑窗 FTS5（contentless_del
 宿主官方会话检索（FTS5 unicode61）把整句汉字切成一个 token，中文子串查询结构性 0 命中；官方实验包索引默认 `:memory:`，重启重建。本插件旁路自建一份持久索引：
 
 - **中文**：索引端与查询端把 CJK 连续段切成双字滑窗；含 `.`、`_`、`-` 的文件名/连字符标识符（如 `request-finish`、`config.js`、`administrators_authorized_keys`）走精确 FTS 短语而不降级子串。
-- **符号/单字精确兜底**：含 `+` 等其它符号（如 `C++`）或单字汉字仍判 risky 走 `instr` 原文子串精确匹配，`C++` 不会退化成 FTS 词 `c` 去误召只含字母 c 的会话。FTS 无结果时也回退子串并在结果里标明 `fallbackUsed: true`、`matchMode: "substring"`。
+- **符号/单字精确兜底**：含 `+` 等其它符号（如 `C++`）或单字汉字仍判 risky 走 `instr` 原文子串精确匹配，`C++` 不会退化成 FTS 词 `c` 去误召只含字母 c 的会话。其中含字母与 `+`/`#` 的词（如 `C++`、`C#`）按**大小写敏感**子串匹配：搜 `C++` 不会误中代码里的小写 `c++` 变量（想专门查小写变量就搜 `c++`），摘录窗口与 `hitKwCount` 同口径。外来 `application_id` 数据库拒开时不做任何写 PRAGMA、自动关闭句柄并保证文件字节与数据分毫不动。FTS 无结果时也回退子串并在结果里标明 `fallbackUsed: true`、`matchMode: "substring"`。
 - **schema 33 瘦身（contentless_delete）**：`docs` 只存 `(rowid, session_id, seq, type, time, raw_text)`（去掉 `token_text` 列），`docs_fts` 为 `content=''`、`contentless_delete=1` 的外部内容 FTS5 表；更新/删除先按 rowid 批量 `DELETE FROM docs_fts WHERE rowid IN (...)` 再删 `docs`、同一事务提交，改写或删除的旧词零幽灵命中。索引 `idx_docs_session(session_id, seq)`。
 - **轻量增量同步**：先用 `stat_key = size:mtimeMs` 快筛跳过未变文件；纯 touch mtime 时内容 sha256 不变只更新 `stat_key` 不重写 docs；正文事件数增长且前 `oldEventCount` 条事件 `prefix_hash`（sha256）完全一致时走 `appendSession` 只追加尾部新文档（标题 doc 固定 `seq = -1` 单独更新不重复插）；前缀哈希不符（rewind / 重写历史）自动回退整会话 `replaceSession`。未变化源连续同步第二次 `added=0, updated=0, skipped=全部`。
 - **SQL 下推**：`store.querySessions(filter)` 用参数化 `WHERE`（`json_each(?)` 传候选/排除 id 列表）下推子代理开关、`cwd`、`dateFrom/dateTo`、排除集合与活跃排除，热路径不再 `SELECT * FROM sessions` 全表拉进 JS；子串兜底扫描也限定在候选 `session_id` 集合内（每批上限 400 防 SQLite 变量上限）。

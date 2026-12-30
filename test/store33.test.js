@@ -2,6 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import path from 'node:path';
 import fs from 'node:fs';
+import crypto from 'node:crypto';
 import { DatabaseSync } from 'node:sqlite';
 import { RecallStore } from '../src/store.js';
 import { search } from '../src/search.js';
@@ -112,4 +113,40 @@ test('旧 schema 32 文件自动清空重建为 33；外来 application_id 拒�
   assert.equal(fCheck.prepare('SELECT x FROM keep_me').get().x, 'precious');
   assert.equal(fCheck.prepare('PRAGMA application_id').get().application_id, 123456789);
   assert.ok(fs.existsSync(pForeign));
+});
+
+test('外来 application_id 拒开：句柄立即释放、文件 SHA256 字节零改动、无 WAL/SHM 残留；非 SQLite 损坏文件同样释放句柄', (t) => {
+  const dir = makeTempDir(t);
+  const pForeign = path.join(dir, 'foreign-strict.sqlite');
+  const fRaw = new DatabaseSync(pForeign);
+  fRaw.exec("PRAGMA journal_mode = DELETE; PRAGMA application_id = 123456789; PRAGMA user_version = 9; CREATE TABLE keep_me(x TEXT); INSERT INTO keep_me VALUES('precious');");
+  fRaw.close();
+
+  const sha256Of = (p) => crypto.createHash('sha256').update(fs.readFileSync(p)).digest('hex');
+  const beforeHash = sha256Of(pForeign);
+
+  assert.throws(() => new RecallStore(pForeign), /foreign database/);
+  // 1) 文件字节逐字节未变（拒开前未执行 journal_mode=WAL 等任何写操作）
+  assert.equal(sha256Of(pForeign), beforeHash, '外来库主文件字节不得有任何改动');
+  assert.equal(fs.existsSync(`${pForeign}-wal`), false, '不得在外来库上残留 -wal');
+  assert.equal(fs.existsSync(`${pForeign}-shm`), false, '不得在外来库上残留 -shm');
+
+  // 2) Windows 下句柄若未释放，rename/rm 会直接报 EBUSY/EPERM
+  const pRenamed = path.join(dir, 'foreign-renamed.sqlite');
+  fs.renameSync(pForeign, pRenamed);
+  assert.equal(fs.existsSync(pForeign), false);
+  assert.equal(fs.existsSync(pRenamed), true);
+  const check = new DatabaseSync(pRenamed);
+  t.after(() => { try { check.close(); } catch {} });
+  assert.equal(check.prepare('SELECT x FROM keep_me').get().x, 'precious');
+  assert.equal(check.prepare('PRAGMA application_id').get().application_id, 123456789);
+  check.close();
+  fs.rmSync(pRenamed, { force: true });
+
+  // 3) 非 SQLite 垃圾文件：构造中 SQL 报错也必须关闭已打开的句柄
+  const pBad = path.join(dir, 'garbage.sqlite');
+  fs.writeFileSync(pBad, Buffer.from('THIS IS NOT A SQLITE DATABASE FILE AT ALL. '.repeat(20)));
+  assert.throws(() => new RecallStore(pBad));
+  fs.renameSync(pBad, path.join(dir, 'garbage-moved.sqlite'));
+  assert.equal(fs.existsSync(pBad), false, '抛错后句柄必须已释放可立即重命名');
 });
