@@ -1,7 +1,7 @@
 {
   "name": "dsh-yuanji",
   "version": "0.6.0",
-  "description": "原迹（dsh-yuanji）DSH 历史会话检索插件：旁路持久索引 + 中文双字滑窗召回 + 子串兜底 + 可选语义增强（默认关）。官方包零改动，只消费宿主读取契约。",
+  "description": "原迹（dsh-yuanji）DSH 历史会话检索插件：本地持久索引，中文关键词与标识符精确搜索，跨会话找回对话原文；凭据自动打码，语义向量增强可选（默认关闭）。",
   "type": "module",
   "license": "SEE LICENSE IN LICENSE",
   "author": "tingfeng-droid",
